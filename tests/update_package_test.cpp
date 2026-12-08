@@ -1,14 +1,22 @@
 #include "update_manifest.h"
 #include "update_package.h"
+#include <filesystem>
 #include <iostream>
 #include <string>
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && argc != 4) return 2;
     std::wstring path;
     for (const char* p=argv[1]; *p; ++p) path += wchar_t(*p);
     lis_update::UpdateZipInfo zip; std::string error;
+    const bool expected = std::string(argv[2]) == "valid";
+    if (argc == 4) {
+        const auto target = std::filesystem::path(argv[3]).wstring();
+        if (lis_update::extract_update_zip(path, target, error) == expected) return 0;
+        std::cerr << error;
+        return 1;
+    }
     const bool result=lis_update::validate_update_zip(path,zip,error);
-    if (result != (std::string(argv[2])=="valid")) { std::cerr<<error;return 1; }
+    if (result != expected) { std::cerr<<error;return 1; }
     if (result && zip.files<2) return 1;
     lis_update::UpdateManifest m;
     m.app_id="lis-workbench"; m.channel="stable"; m.version="v2026.10.12";

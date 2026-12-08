@@ -1,17 +1,16 @@
 #include "update_manifest.h"
 #include "update_source.h"
 #include "update_package.h"
+#include "update_updater.h"
 
 #ifdef _WIN32
 
 #include <windows.h>
 #include <shellapi.h>
-#include <shldisp.h>
+#include <objbase.h>
 
-#include <algorithm>
-#include <cstdint>
-#include <ctime>
 #include <cwchar>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -48,8 +47,9 @@ std::string wide_to_utf8(const std::wstring& value) {
 }
 
 std::wstring last_error_text(const wchar_t* action) {
+    const DWORD code = GetLastError();
     std::wostringstream out;
-    out << action << L" failed (win32=" << GetLastError() << L")";
+    out << action << L" failed (win32=" << code << L")";
     return out.str();
 }
 
@@ -67,11 +67,6 @@ bool file_exists(const std::wstring& path) {
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-std::wstring parent_dir(const std::wstring& path) {
-    const size_t pos = path.find_last_of(L"\\/");
-    return pos == std::wstring::npos ? L"" : path.substr(0, pos);
-}
-
 bool ensure_directory(const std::wstring& path, std::wstring& error) {
     if (path.empty() || is_directory(path)) return true;
     const size_t pos = path.find_last_of(L"\\/");
@@ -83,39 +78,6 @@ bool ensure_directory(const std::wstring& path, std::wstring& error) {
         return true;
     }
     error = last_error_text(L"CreateDirectoryW");
-    return false;
-}
-
-bool delete_tree(const std::wstring& path, std::wstring& error) {
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES) return true;
-    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        if (DeleteFileW(path.c_str())) return true;
-        error = last_error_text(L"DeleteFileW");
-        return false;
-    }
-
-    WIN32_FIND_DATAW data{};
-    const std::wstring pattern = join_path(path, L"*");
-    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            if (is_dot_entry(data.cFileName)) continue;
-            if (!delete_tree(join_path(path, data.cFileName), error)) {
-                FindClose(find);
-                return false;
-            }
-        } while (FindNextFileW(find, &data));
-        const DWORD last = GetLastError();
-        FindClose(find);
-        if (last != ERROR_NO_MORE_FILES) {
-            error = L"directory enumeration failed";
-            return false;
-        }
-    }
-
-    if (RemoveDirectoryW(path.c_str())) return true;
-    error = last_error_text(L"RemoveDirectoryW");
     return false;
 }
 
@@ -212,150 +174,6 @@ bool copy_tree(const std::wstring& source, const std::wstring& target,
     return true;
 }
 
-bool directory_snapshot(const std::wstring& path, std::uint64_t& files, std::uint64_t& bytes) {
-    WIN32_FIND_DATAW data{};
-    const std::wstring pattern = join_path(path, L"*");
-    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
-    if (find == INVALID_HANDLE_VALUE) return false;
-
-    files = 0;
-    bytes = 0;
-    do {
-        if (is_dot_entry(data.cFileName)) continue;
-        const std::wstring child = join_path(path, data.cFileName);
-        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            std::uint64_t child_files = 0;
-            std::uint64_t child_bytes = 0;
-            if (directory_snapshot(child, child_files, child_bytes)) {
-                files += child_files;
-                bytes += child_bytes;
-            }
-        } else {
-            ++files;
-            bytes += (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) |
-                     static_cast<std::uint64_t>(data.nFileSizeLow);
-        }
-    } while (FindNextFileW(find, &data));
-
-    FindClose(find);
-    return true;
-}
-
-bool extract_zip_with_shell(const std::wstring& zip_path, const std::wstring& target_dir,
-                            const std::wstring& required_exe, std::wstring& error) {
-    if (!file_exists(zip_path)) {
-        error = L"package file does not exist";
-        return false;
-    }
-    lis_update::UpdateZipInfo expected;
-    std::string zip_error;
-    if (!lis_update::validate_update_zip(zip_path, expected, zip_error)) {
-        error = std::wstring(zip_error.begin(), zip_error.end());
-        return false;
-    }
-    if (!delete_tree(target_dir, error) || !ensure_directory(target_dir, error)) {
-        return false;
-    }
-
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool owns_com = SUCCEEDED(hr);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
-        error = L"CoInitializeEx failed";
-        return false;
-    }
-
-    IShellDispatch* shell = nullptr;
-    hr = CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_INPROC_SERVER,
-                          IID_IShellDispatch, reinterpret_cast<void**>(&shell));
-    if (FAILED(hr) || !shell) {
-        if (owns_com) CoUninitialize();
-        error = L"CoCreateInstance Shell.Application failed";
-        return false;
-    }
-
-    VARIANT zip_variant{};
-    VARIANT target_variant{};
-    VariantInit(&zip_variant);
-    VariantInit(&target_variant);
-    zip_variant.vt = VT_BSTR;
-    zip_variant.bstrVal = SysAllocString(zip_path.c_str());
-    target_variant.vt = VT_BSTR;
-    target_variant.bstrVal = SysAllocString(target_dir.c_str());
-
-    Folder* zip_folder = nullptr;
-    Folder* target_folder = nullptr;
-    hr = shell->NameSpace(zip_variant, &zip_folder);
-    if (SUCCEEDED(hr) && zip_folder) {
-        hr = shell->NameSpace(target_variant, &target_folder);
-    }
-    VariantClear(&zip_variant);
-    VariantClear(&target_variant);
-    shell->Release();
-
-    if (FAILED(hr) || !zip_folder || !target_folder) {
-        if (zip_folder) zip_folder->Release();
-        if (target_folder) target_folder->Release();
-        if (owns_com) CoUninitialize();
-        error = L"open zip or target folder failed";
-        return false;
-    }
-
-    FolderItems* items = nullptr;
-    hr = zip_folder->Items(&items);
-    if (FAILED(hr) || !items) {
-        zip_folder->Release();
-        target_folder->Release();
-        if (owns_com) CoUninitialize();
-        error = L"read zip items failed";
-        return false;
-    }
-
-    VARIANT item_variant{};
-    VARIANT option_variant{};
-    VariantInit(&item_variant);
-    VariantInit(&option_variant);
-    item_variant.vt = VT_DISPATCH;
-    item_variant.pdispVal = items;
-    option_variant.vt = VT_I4;
-    option_variant.lVal = 4 | 16 | 512 | 1024;
-    hr = target_folder->CopyHere(item_variant, option_variant);
-
-    items->Release();
-    zip_folder->Release();
-    target_folder->Release();
-    if (owns_com) CoUninitialize();
-
-    if (FAILED(hr)) {
-        error = L"extract zip failed";
-        return false;
-    }
-
-    const std::wstring required_path = join_path(target_dir, required_exe);
-    std::uint64_t last_files = 0;
-    std::uint64_t last_bytes = 0;
-    int stable_ticks = 0;
-    for (int i = 0; i < 180; ++i) {
-        std::uint64_t files = 0;
-        std::uint64_t bytes = 0;
-        if (file_exists(required_path) && directory_snapshot(target_dir, files, bytes) &&
-            files == expected.files && bytes == expected.expanded_bytes) {
-            if (files == last_files && bytes == last_bytes) {
-                ++stable_ticks;
-            } else {
-                stable_ticks = 0;
-                last_files = files;
-                last_bytes = bytes;
-            }
-        }
-        if (stable_ticks >= 4) {
-            return true;
-        }
-        Sleep(500);
-    }
-    error = L"extract zip timed out or package does not contain app exe";
-    return false;
-}
-
 std::wstring current_module_path() {
     std::wstring path(MAX_PATH, L'\0');
     DWORD len = GetModuleFileNameW(nullptr, &path[0], static_cast<DWORD>(path.size()));
@@ -427,7 +245,7 @@ bool validate_manifest_if_present(const Options& options, std::wstring& error) {
     }
     if (!options.package_file.empty() &&
         !lis_update::verify_update_package(options.package_file, manifest, parse_error)) {
-        error = L"package integrity check failed";
+        error = L"package integrity check failed: " + std::wstring(parse_error.begin(), parse_error.end());
         return false;
     }
     return true;
@@ -443,7 +261,7 @@ int run_update(const Options& options) {
         package_lock.handle = CreateFileW(options.package_file.c_str(), GENERIC_READ,
             FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (package_lock.handle == INVALID_HANDLE_VALUE) {
-            append_log(options.app_dir, L"cannot lock update package");
+            append_log(options.app_dir, last_error_text(L"open update package"));
             return 2;
         }
     }
@@ -457,15 +275,33 @@ int run_update(const Options& options) {
         return 5;
     }
 
+    struct StagingDirectory {
+        std::wstring path;
+        ~StagingDirectory() {
+            if (path.empty()) return;
+            std::error_code ignored;
+            std::filesystem::remove_all(std::filesystem::path(path), ignored);
+        }
+    } staging;
+
     std::wstring package_dir = options.package_dir;
     if (package_dir.empty()) {
-        const std::wstring base = parent_dir(options.package_file);
-        package_dir = join_path(base.empty() ? options.app_dir : base, L"expanded");
-        append_log(options.app_dir, L"extracting package file");
-        if (!extract_zip_with_shell(options.package_file, package_dir, options.app_exe, error)) {
-            append_log(options.app_dir, L"extract failed: " + error);
+        GUID id{};
+        wchar_t name[40]{};
+        const HRESULT hr = CoCreateGuid(&id);
+        if (FAILED(hr) || !StringFromGUID2(id, name, 40)) {
+            append_log(options.app_dir, L"cannot generate extraction directory name");
             return 10;
         }
+        const auto base = std::filesystem::path(options.package_file).parent_path().wstring();
+        package_dir = join_path(base.empty() ? options.app_dir : base, name);
+        append_log(options.app_dir, L"extracting package file");
+        std::string zip_error;
+        if (!lis_update::extract_update_zip(options.package_file, package_dir, zip_error)) {
+            append_log(options.app_dir, L"extract failed: " + std::wstring(zip_error.begin(), zip_error.end()));
+            return 10;
+        }
+        staging.path = package_dir;
     }
     if (!is_directory(package_dir)) {
         append_log(options.app_dir, L"package directory does not exist");
@@ -483,10 +319,12 @@ int run_update(const Options& options) {
     }
 
     const std::wstring running_updater = current_module_path();
-    if (!copy_tree(package_dir, options.app_dir, {L"ClientConfig.ini", L"log"}, running_updater, error)) {
+    if (!copy_tree(package_dir, options.app_dir, {L"ClientConfig.ini", L"log", lis_update::kUpdaterExeName},
+                   running_updater, error)) {
         append_log(options.app_dir, L"replace failed: " + error);
         std::wstring restore_error;
-        if (!copy_tree(backup_dir, options.app_dir, {L"backup", L"log"}, running_updater, restore_error)) {
+        if (!copy_tree(backup_dir, options.app_dir, {L"backup", L"log", lis_update::kUpdaterExeName},
+                       running_updater, restore_error)) {
             append_log(options.app_dir, L"rollback failed: " + restore_error);
             return 8;
         }
@@ -511,7 +349,7 @@ int wmain(int argc, wchar_t** argv) {
     // A read-only capability probe; old updaters reject this option.
     if (argc == 3 && std::wstring(argv[1]) == L"--check-protocol") {
         return (std::wstring(argv[2]) == L"1.0.0" ||
-                wide_to_utf8(argv[2]) == lis_update::kUpdaterProtocolVersion) ? 0x4c4953 : 1;
+                wide_to_utf8(argv[2]) == lis_update::kUpdaterProtocolVersion) ? lis_update::kUpdaterProtocolAccepted : 1;
     }
     Options options;
     std::wstring error;

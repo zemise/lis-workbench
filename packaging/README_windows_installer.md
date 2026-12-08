@@ -12,7 +12,7 @@
 
 CI 会从 LabelPrint GitHub Release 下载 `v1.2.10` 的 Win7 兼容包，通过 `build_main.ps1 -LabelPrintPackagePath` 传给 CMake，再用 `packaging/LISWorkbench.nsi` 打包。产物可从 Actions 页面下载 Artifacts。安装包会包含 `lis_workbench.exe` 和自动更新器 `Updater.exe`。出于隐私考虑，HIV 统计表 DOCX 模版不随安装包发布，需要在页面中通过 `上传模版` 放入安装目录 `templates\HIVStatisticsTemplate.docx`。常用电话 RTF 文件同样不随安装包发布，现场可在 `常用电话` 页面上传，或自行放入安装目录 `documents`。
 
-推送与 `src/version.h` 一致的 `v*` 标签时，例如 `v2026.11.25`，CI 会自动创建或更新同名 GitHub Release 并上传产物。普通分支 push 和 PR 只生成 Actions artifact。
+推送与 `src/version.h` 一致的 `v*` 标签时，例如 `v2026.12.09`，CI 会自动创建或更新同名 GitHub Release 并上传产物。普通分支 push 和 PR 只生成 Actions artifact。
 
 ```text
 LISWorkbench-Setup-<version>-win7-win11.exe
@@ -108,7 +108,7 @@ out\windows\update\updates\LISWorkbench-<version>-win7-win11.zip
 
 # NSIS 安装包
 New-Item -ItemType Directory -Force out\windows\installer
-& "C:\Program Files (x86)\NSIS\makensis.exe" /DAPP_VERSION=v2026.11.25 /DAPP_EXE=lis_workbench.exe /DBUILD_DIR=..\build\main-app\Release /DOUTPUT_DIR=..\out\windows\installer /DOUTPUT_NAME=LISWorkbench-Setup.exe packaging\LISWorkbench.nsi
+& "C:\Program Files (x86)\NSIS\makensis.exe" /DAPP_VERSION=v2026.12.09 /DAPP_EXE=lis_workbench.exe /DBUILD_DIR=..\build\main-app\Release /DOUTPUT_DIR=..\out\windows\installer /DOUTPUT_NAME=LISWorkbench-Setup.exe packaging\LISWorkbench.nsi
 ```
 
 如果只面向 Windows 10/11，可以使用 VS 2026 对应的 LabelPrint release 包：
@@ -190,11 +190,27 @@ nmake
 
 版本日期使用发布当天（项目按 Asia/Shanghai），首次发布为 `vYYYY.MM.DD`，后续依次 `.1`、`.2`。修订号为 1～999999999 的整数，不补零，不使用 `.0`；不修改已有标签或包内容。主程序、安装包、ZIP、manifest 和 Release 标签必须一致。
 
-当前源码版本为 `v2026.11.25`，发布时使用同名标签。常规报告的版本变化见 [CHANGELOG](../CHANGELOG.md)。升级无需迁移数据库，发送和手工复查使用现有 LIS 表、字段及系统配置。医生站通知需要工作站现有的 `TrasenMessage.dll`，手工复查模板使用兼容的本机 `sgfc.xml`。规则与操作见[使用说明](../docs/USAGE.md)，隔离数据库回归和现场验收项见[开发说明](../docs/DEVELOPMENT.md#常规报告发送手工复查与取消审核)。打包前应重新构建，安装或替换前退出已有工作台进程。
+当前源码版本为 `v2026.12.09`，发布时使用同名标签。版本变化见 [CHANGELOG](../CHANGELOG.md)。打包前应重新构建，安装或替换前退出已有工作台进程。
 
 旧的 `v2026.10.13`、`.14`、`.15` 按顺序作为 10 月 12 日修订 1～3 比较，原标签保留；这些标签已经占用，日后同日期发布应使用未占用的修订后缀。CI 显式将新 Release 标记为 Latest，确保固定 manifest URL 与 `make db-update-package` 获取本次发布。
 
-旧客户端和旧 Updater 仅接受三段版本，首次迁移至日期修订版本需完整安装一次。已完成该迁移、具备更新器能力 `1.1.0` 的客户端，本次常规报告更新可沿用现有更新方式，Updater 和更新协议保持原样。Windows 发布脚本生成 manifest 的 `minUpdaterVersion` 为 `1.1.0`，macOS Makefile 目前沿用 `1.0.0` 声明；客户端与更新器兼容两种 manifest。数据库表结构不变，发布脚本在事务内按日期及修订号比较，并兼容上述三项旧标识，不允许降级；必须重新生成并复制整个上传目录，不能沿用旧版上传脚本。
+仅接受三段版本的旧客户端和旧 Updater 首次迁移至日期修订版本时，需完整安装一次。Windows 发布脚本生成 manifest 的 `minUpdaterVersion` 为 `1.1.0`，macOS Makefile 沿用 `1.0.0` 声明，客户端与更新器兼容两种 manifest。发布脚本在事务内按日期及修订号比较并拒绝降级，兼容上述三项旧标识。上传时使用重新生成的完整上传目录。
+
+### LIS 更新包解压修复
+
+`v2026.12.09` 的 `Updater.exe` 自行解压 ZIP 并逐文件校验，解压成功后才开始备份和替换。数据库表结构和更新协议沿用现有版本。
+
+旧版日志出现 `open zip or target folder failed` 时，先退出工作台并等待更新器退出，再运行本版或更新版本的完整安装包，选择原安装目录覆盖升级。也可从同版正式发布包取出 `Updater.exe`，替换原安装目录中的同名文件，再启动工作台重试。自动更新会跳过正在运行的更新器，受影响工作站需要通过上述方式先装上修复版。
+
+验证自动更新时，LIS 已发布版本须高于本机版本。若已用完整安装包升级到本版，使用后续更高版本的测试包验证。安装成功后，`log/updater.log` 会记录 `update completed`，重启后的「关于」窗口应显示所安装的版本。
+
+### LIS 更新器能力检查与恢复
+
+旧版提示 `updater capability is missing` 表示新版本安装前的更新器探测失败。缺文件、Windows 拒绝启动、进程超时、加载依赖失败和协议不兼容都可能触发该提示。查看同一时段的工作台日志可定位新版探测原因。工作台按日记录 `update helper` 诊断，安装进程开始后另写 `log/updater.log`。
+
+如果日志显示 `create_process win32=740`，说明 Windows 要求提升权限才允许启动旧更新器。新版 `Updater.exe` 已明确声明使用当前用户权限，仍需当前用户具备安装目录的写权限。
+
+新版工作台在安装已校验的 LIS 更新包时，可修复本机缺失、无法加载或协议不兼容的 `Updater.exe`。更新包须通过大小与 SHA-256 校验，候选更新器须通过协议自检，随后在安装目录内替换同名文件。探测超时或系统拒绝执行时会保留原文件，并显示重试或排查提示。修复失败时，工作台日志中的 `repair_failed` 会记录具体环节。仍在运行旧版工作台且被旧提示挡住的机器需用完整安装包覆盖升级，才能使用新的恢复逻辑。
 
 ### 发布阶段 SQL 错误 195
 

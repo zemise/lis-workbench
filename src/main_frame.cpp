@@ -15,7 +15,6 @@
 #include <iphlpapi.h>
 #include <memory>
 #include <optional>
-#include <shellapi.h>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -53,6 +52,7 @@
 #include "update_source.h"
 #include "update_database.h"
 #include "update_package.h"
+#include "update_updater.h"
 #include "version.h"
 #include "win32_control_id.h"
 #include "window_task.h"
@@ -99,7 +99,6 @@ constexpr int ID_SCHEDULED_CHECK_TIMER = 5003;
 constexpr const wchar_t *MDI_CHILD_CLASS = L"MdiPlaceholderChild";
 constexpr const wchar_t *UPDATE_CACHE_DIR_NAME = L"LISWorkbench\\UpdateCache";
 constexpr const wchar_t *UPDATE_APP_EXE_NAME = L"lis_workbench.exe";
-constexpr const wchar_t *UPDATE_UPDATER_EXE_NAME = L"Updater.exe";
 
 app::Context g_ctx;
 std::optional<login::Identity> g_identity;
@@ -438,12 +437,6 @@ UpdateSourceConfig loadUpdateSourceConfig() {
   return cfg;
 }
 
-bool localFileExists(const std::wstring &path) {
-  const DWORD attrs = GetFileAttributesW(path.c_str());
-  return attrs != INVALID_FILE_ATTRIBUTES &&
-         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
-}
-
 std::wstring quoteProcessArg(const std::wstring &value) {
   std::wstring out = L"\"";
   for (wchar_t ch : value) {
@@ -473,21 +466,15 @@ std::wstring programDataUpdateCacheDir() {
   return lis_update::join_update_path(base, UPDATE_CACHE_DIR_NAME);
 }
 
-bool hasCompatibleUpdater() {
-  const auto path = lis_update::join_update_path(search::module_dir(), UPDATE_UPDATER_EXE_NAME);
-  auto command = quoteProcessArg(path) + L" --check-protocol " + search::utf8_to_wide(lis_update::kUpdaterProtocolVersion);
-  STARTUPINFOW startup{}; startup.cb = sizeof(startup);
-  PROCESS_INFORMATION process{};
-  if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                      nullptr, nullptr, &startup, &process)) return false;
-  bool ok = false;
-  if (WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0) {
-    DWORD code=0; ok = GetExitCodeProcess(process.hProcess, &code) && code == 0x4c4953;
-  } else {
-    TerminateProcess(process.hProcess, 1);
-  }
-  CloseHandle(process.hThread); CloseHandle(process.hProcess);
-  return ok;
+std::string updateHelperError(const lis_update::UpdaterCheck& checked) {
+  if (!checked.ready) LOG_WARN("update helper " + checked.diagnostic);
+  else if (!checked.diagnostic.empty()) LOG_INFO("update helper " + checked.diagnostic);
+  return checked.error;
+}
+
+std::string prepareLisUpdateHelper(const lis_update::UpdateCheckResult& result, const std::atomic<bool>& cancelled) {
+  return updateHelperError(lis_update::prepare_lis_updater(search::module_dir(),
+      result.package_path, result.manifest, cancelled));
 }
 
 bool enoughInstallSpace(const std::wstring& package_path) {
@@ -517,21 +504,11 @@ bool launchUpdaterForPackage(HWND hwnd, const std::wstring &package_path,
                              const std::wstring &manifest_path = {}, bool closeWindow = true) {
   const std::wstring app_dir = search::module_dir();
   const std::wstring updater_path =
-      lis_update::join_update_path(app_dir, UPDATE_UPDATER_EXE_NAME);
-  if (!hasCompatibleUpdater()) {
-    MessageBoxW(hwnd, L"本机更新器不支持当前更新协议，请先使用完整安装包升级。", L"安装更新", MB_ICONERROR);
-    return false;
-  }
+      lis_update::join_update_path(app_dir, lis_update::kUpdaterExeName);
   if (!manifest_path.empty() && !enoughInstallSpace(package_path)) {
     MessageBoxW(hwnd,L"安装目录空间不足或无法完整备份，请检查磁盘空间及文件访问权限。",L"安装更新",MB_ICONERROR);
     return false;
   }
-  if (!localFileExists(updater_path)) {
-    MessageBoxW(hwnd, L"安装目录中未找到 Updater.exe。", L"安装更新",
-                MB_ICONERROR);
-    return false;
-  }
-
   std::wstring args;
   args += L"--app-dir " + quoteProcessArg(app_dir);
   args += L" --app-exe " + quoteProcessArg(UPDATE_APP_EXE_NAME);
@@ -539,13 +516,20 @@ bool launchUpdaterForPackage(HWND hwnd, const std::wstring &package_path,
   args += L" --pid " + std::to_wstring(GetCurrentProcessId());
   if (!manifest_path.empty()) args += L" --manifest " + quoteProcessArg(manifest_path);
 
-  HINSTANCE started =
-      ShellExecuteW(nullptr, L"open", updater_path.c_str(), args.c_str(),
-                    app_dir.c_str(), SW_SHOWNORMAL);
-  if (reinterpret_cast<INT_PTR>(started) <= 32) {
-    MessageBoxW(hwnd, L"启动 Updater.exe 失败。", L"安装更新", MB_ICONERROR);
+  auto command = quoteProcessArg(updater_path) + L" " + args;
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process{};
+  if (!CreateProcessW(updater_path.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                      nullptr, app_dir.c_str(), &startup, &process)) {
+    const DWORD code = GetLastError();
+    LOG_WARN("update helper install_launch win32=" + std::to_string(code));
+    const auto message = L"启动 Updater.exe 失败（Windows 错误 " + std::to_wstring(code) + L"）。";
+    MessageBoxW(hwnd, message.c_str(), L"安装更新", MB_ICONERROR);
     return false;
   }
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
 
   if (closeWindow) PostMessageW(hwnd, WM_CLOSE, 0, 0);
   return true;
@@ -627,6 +611,12 @@ ManualUpdateCheckDone downloadLisUpdate(const UpdateSourceConfig& cfg,
   return downloaded;
 }
 
+void discardLisDownload(const std::wstring& package_path) {
+  if (package_path.empty()) return;
+  std::error_code ec;
+  std::filesystem::remove_all(std::filesystem::path(package_path).parent_path(), ec);
+}
+
 struct StartupUpdateState {
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
   bool updaterLaunched = false;
@@ -693,15 +683,15 @@ bool runStartupLisUpdate(HINSTANCE instance) {
         done.result.update_available = done.ok && lis_update::compare_version_strings(
             done.result.manifest.version, search::kVersion) > 0;
         if (!done.result.update_available || cancel->load()) return done;
-        if (!hasCompatibleUpdater()) {
-          done.ok = false;
-          done.error = "updater capability is missing; upgrade using the complete installer first";
-          return done;
-        }
         context.post([status, cancel] {
           if (!cancel->load()) SetWindowTextW(status, L"发现 LIS 新版本，正在下载并校验，完成后将自动安装重启…");
         });
-        return downloadLisUpdate(cfg, done.result.manifest, cancel, root);
+        done = downloadLisUpdate(cfg, done.result.manifest, cancel, root);
+        if (done.ok && !cancel->load()) {
+          done.error = prepareLisUpdateHelper(done.result, *cancel);
+          done.ok = done.error.empty();
+        }
+        return done;
       },
       [hwnd, cfg, &state](std::optional<ManualUpdateCheckDone> done, std::exception_ptr error) {
         if (!IsWindow(hwnd)) return;
@@ -720,10 +710,7 @@ bool runStartupLisUpdate(HINSTANCE instance) {
             MessageBoxW(hwnd, message.c_str(), L"LIS 更新", MB_OK | MB_ICONWARNING);
           }
         }
-        if (!state.updaterLaunched && done && !done->result.package_path.empty()) {
-          std::error_code ec;
-          std::filesystem::remove_all(std::filesystem::path(done->result.package_path).parent_path(), ec);
-        }
+        if (!state.updaterLaunched && done) discardLisDownload(done->result.package_path);
         DestroyWindow(hwnd);
         app::wake_window_message_loop();
       });
@@ -741,6 +728,43 @@ bool runStartupLisUpdate(HINSTANCE instance) {
   return state.updaterLaunched || state.closed;
 }
 
+void prepareManualLisInstall(HWND hwnd, const UpdateSourceConfig& cfg,
+                             const std::shared_ptr<std::atomic<bool>>& cancel,
+                             const lis_update::UpdateCheckResult& result) {
+  g_manualUpdateChecking = true;
+  setMainStatusText(L"正在检查安装所需的更新器；再次点击检查更新可取消...");
+  const bool queued = g_manualUpdateTask.start<std::string>(
+      [result, cancel] { return prepareLisUpdateHelper(result, *cancel); },
+      [hwnd, cfg, cancel, path = result.package_path](std::optional<std::string> error, std::exception_ptr exception) {
+        g_manualUpdateChecking = false;
+        setMainStatusText(L"就绪");
+        if (!IsWindow(hwnd) || cancel->load()) {
+          discardLisDownload(path);
+          return;
+        }
+        if (!sameLisConfig(cfg, loadUpdateSourceConfig())) {
+          discardLisDownload(path);
+          MessageBoxW(hwnd, L"数据库或更新源配置已改变，请重新检查更新。", L"LIS 更新", MB_ICONINFORMATION);
+          return;
+        }
+        if (exception || !error || !error->empty()) {
+          discardLisDownload(path);
+          const auto message = error ? search::utf8_to_wide(*error) : L"更新器检查失败。";
+          MessageBoxW(hwnd, message.c_str(), L"LIS 安装失败", MB_ICONERROR);
+          return;
+        }
+        const bool launched = launchUpdaterForPackage(hwnd, path, path + L".json");
+        LOG_INFO(std::string("LIS update phase=updater_launch outcome=") + (launched ? "success" : "failed"));
+        if (!launched) discardLisDownload(path);
+      });
+  if (!queued) {
+    discardLisDownload(result.package_path);
+    g_manualUpdateChecking = false;
+    setMainStatusText(L"就绪");
+    MessageBoxW(hwnd, L"无法启动更新器检查任务。", L"LIS 安装失败", MB_ICONERROR);
+  }
+}
+
 void startLisUpdateCheck(HWND hwnd, const UpdateSourceConfig& cfg) {
   if (cfg.db.server.empty() || cfg.db.initial_database.empty() || cfg.db.user.empty()) {
     MessageBoxW(hwnd, L"请先在系统设置中配置 LIS 数据库连接。", L"检查更新", MB_ICONWARNING);
@@ -753,13 +777,8 @@ void startLisUpdateCheck(HWND hwnd, const UpdateSourceConfig& cfg) {
   bool queued = g_manualUpdateTask.start<ManualUpdateCheckDone>(
       [cfg, cancel] {
         ManualUpdateCheckDone done;
-        LisUpdateActivity activity("updater_protocol");
-        if (!hasCompatibleUpdater()) {
-          done.error = "updater capability is missing; upgrade using the complete installer first";
-          return done;
-        }
+        LisUpdateActivity activity("metadata");
         lis_update::DatabaseUpdateSource source(cfg.db, [cancel]{return cancel->load();});
-        activity.phase="metadata";
         done.ok = source.fetch_manifest(done.result.manifest, done.error);
         if(done.ok) activity.capture(done.result.manifest);
         activity.outcome=cancel->load()?"cancelled":(done.ok?"success":"failed");
@@ -803,10 +822,7 @@ void startLisUpdateCheck(HWND hwnd, const UpdateSourceConfig& cfg) {
               g_manualUpdateChecking=false; setMainStatusText(L"就绪");
               // This path belongs to this task's GUID directory; shared complete caches remain reusable.
               const auto discardSession = [&] {
-                if (downloaded && !downloaded->result.package_path.empty()) {
-                  std::error_code ec;
-                  std::filesystem::remove_all(std::filesystem::path(downloaded->result.package_path).parent_path(),ec);
-                }
+                if (downloaded) discardLisDownload(downloaded->result.package_path);
               };
               if (!IsWindow(hwnd) || cancel->load()) { discardSession(); return; }
               if (!sameLisConfig(cfg,loadUpdateSourceConfig())) {
@@ -820,10 +836,7 @@ void startLisUpdateCheck(HWND hwnd, const UpdateSourceConfig& cfg) {
               }
               if (MessageBoxW(hwnd,L"更新包已下载并校验。是否立即安装并重启？",L"LIS 更新",
                               MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)==IDYES && sameLisConfig(cfg,loadUpdateSourceConfig())) {
-                const auto& path=downloaded->result.package_path;
-                const bool launched=launchUpdaterForPackage(hwnd,path,path+L".json");
-                LOG_INFO(std::string("LIS update phase=updater_launch outcome=")+(launched?"success":"failed"));
-                if(!launched) discardSession();
+                prepareManualLisInstall(hwnd, cfg, cancel, downloaded->result);
               } else {
                 LOG_INFO("LIS update phase=install_confirmation outcome=declined_or_config_changed");
                 discardSession();
@@ -879,6 +892,12 @@ void startManualUpdateCheck(HWND hwnd) {
 
         done.ok = lis_update::check_and_fetch_update(
             *source, search::kVersion, cache_dir, done.result, done.error);
+        if (done.ok && done.result.update_available) {
+          const auto app_dir = search::module_dir();
+          done.error = updateHelperError(lis_update::probe_updater(
+              app_dir, lis_update::join_update_path(app_dir, lis_update::kUpdaterExeName)));
+          done.ok = done.error.empty();
+        }
         return done;
       },
       [hwnd](std::optional<ManualUpdateCheckDone> done,
