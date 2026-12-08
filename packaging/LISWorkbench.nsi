@@ -4,7 +4,7 @@ Unicode false
 !define APP_NAME "LIS Workbench"
 !endif
 !ifndef APP_VERSION
-!define APP_VERSION "v2026.11.25"
+!define APP_VERSION "v2026.12.09"
 !endif
 !ifndef APP_EXE
 !define APP_EXE "lis_workbench.exe"

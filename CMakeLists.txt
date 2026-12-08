@@ -87,6 +87,14 @@ elseif(NOT APPLE)
     target_link_libraries(search_core PUBLIC OpenSSL::Crypto)
 endif()
 
+add_library(update_inflate STATIC
+    external/miniz/miniz.c
+    external/miniz/miniz_tinfl.c
+)
+target_include_directories(update_inflate SYSTEM PUBLIC external/miniz)
+target_compile_definitions(update_inflate PUBLIC
+    MINIZ_NO_ARCHIVE_APIS MINIZ_NO_DEFLATE_APIS MINIZ_NO_STDIO MINIZ_NO_ZLIB_APIS)
+
 add_library(update_core STATIC
     src/update_manifest.cpp
     src/update_source.cpp
@@ -95,8 +103,10 @@ add_library(update_core STATIC
 )
 target_include_directories(update_core PUBLIC src)
 target_compile_definitions(update_core PUBLIC UNICODE _UNICODE NOMINMAX ${LIS_WIN7_COMPAT_DEFINITIONS})
+target_link_libraries(update_core PRIVATE update_inflate)
 if(WIN32)
-    target_link_libraries(update_core PUBLIC advapi32 urlmon odbc32)
+    target_sources(update_core PRIVATE src/update_updater.cpp)
+    target_link_libraries(update_core PUBLIC advapi32 urlmon odbc32 ole32)
 endif()
 
 if(WIN32)
@@ -237,6 +247,8 @@ add_executable(main_app WIN32
 set_target_properties(main_app PROPERTIES OUTPUT_NAME lis_workbench)
 target_include_directories(main_app PRIVATE src resource)
 target_compile_definitions(main_app PRIVATE UNICODE _UNICODE NOMINMAX ${LIS_WIN7_COMPAT_DEFINITIONS})
+target_sources(main_app PRIVATE external/miniz/license.rc)
+target_include_directories(main_app PRIVATE external/miniz)
 target_link_libraries(main_app PRIVATE login_source_runtime search_ui_core search_core update_core sqlite3_amalgamation comctl32 comdlg32 gdiplus shell32 ole32 uxtheme iphlpapi ws2_32 winspool dbghelp shlwapi xmllite)
 if(WIN32)
     target_link_libraries(main_app PRIVATE dwmapi)
@@ -262,14 +274,13 @@ endif()
 # ── Standalone updater ────────────────────────────────────────
 add_executable(updater
     src/updater_main.cpp
+    resource/updater.rc
+    external/miniz/license.rc
 )
 set_target_properties(updater PROPERTIES OUTPUT_NAME Updater)
-target_include_directories(updater PRIVATE src)
+target_include_directories(updater PRIVATE src resource external/miniz)
 target_compile_definitions(updater PRIVATE UNICODE _UNICODE NOMINMAX ${LIS_WIN7_COMPAT_DEFINITIONS})
-target_link_libraries(updater PRIVATE update_core)
-if(WIN32)
-    target_link_libraries(updater PRIVATE shell32 ole32 oleaut32)
-endif()
+target_link_libraries(updater PRIVATE update_core shell32 ole32)
 if(MSVC)
     target_link_options(updater PRIVATE /MANIFEST:NO)
 endif()
@@ -310,6 +321,23 @@ if(BUILD_TESTING)
         if(NOT CMAKE_CROSSCOMPILING)
             add_test(NAME update_package_tests
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/update_package_test.py $<TARGET_FILE:update_package_tests>)
+        endif()
+        if(WIN32)
+            add_executable(update_updater_tests tests/update_updater_test.cpp resource/updater.rc)
+            target_include_directories(update_updater_tests PRIVATE resource)
+            target_link_libraries(update_updater_tests PRIVATE update_core)
+            if(MSVC)
+                target_link_options(update_updater_tests PRIVATE /MANIFEST:NO)
+            endif()
+            add_dependencies(update_updater_tests updater)
+            if(MINGW)
+                target_link_options(update_updater_tests PRIVATE -municode -static -static-libgcc -static-libstdc++)
+            endif()
+            if(NOT CMAKE_CROSSCOMPILING)
+                add_test(NAME update_updater_tests
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/update_updater_test.py
+                        $<TARGET_FILE:update_updater_tests> $<TARGET_FILE:updater>)
+            endif()
         endif()
     endif()
     add_executable(regular_report_comparison_tests
@@ -488,7 +516,7 @@ if(BUILD_TESTING)
             login_core_tests
             login_database_tests
             login_dialog_tests
-            update_database_tests update_package_tests db_update_upload_offline_tests
+            update_database_tests update_package_tests update_updater_tests db_update_upload_offline_tests
             db_update_package_tests regular_report_comparison_tests regular_report_tracking_tests
             microbiology_quick_machine_tests microbiology_label_tests regular_report_barcode_range_tests
             regular_report_audit_tests

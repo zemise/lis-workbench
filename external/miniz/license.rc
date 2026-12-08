@@ -1,0 +1,2 @@
+// Include the miniz notice in the standalone updater and update packages.
+MINIZ_LICENSE RCDATA "LICENSE"
