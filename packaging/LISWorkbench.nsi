@@ -4,7 +4,7 @@ Unicode false
 !define APP_NAME "LIS Workbench"
 !endif
 !ifndef APP_VERSION
-!define APP_VERSION "v2026.12.09"
+!define APP_VERSION "v2026.12.17"
 !endif
 !ifndef APP_EXE
 !define APP_EXE "lis_workbench.exe"
@@ -49,9 +49,6 @@ Section "Install"
   !endif
   !if /FileExists "${BUILD_DIR}\*.dll"
     File "${BUILD_DIR}\*.dll"
-  !endif
-  !if /FileExists "${BUILD_DIR}\*.pdb"
-    File "${BUILD_DIR}\*.pdb"
   !endif
   !ifdef VC_REDIST_DIR
     !if /FileExists "${VC_REDIST_DIR}\*.dll"

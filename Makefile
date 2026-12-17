@@ -1,5 +1,5 @@
 # LIS Workbench — Makefile for macOS cross-compilation with MinGW-w64
-# Maven-style goals: clean compile test package verify install run help
+# Maven-style goals: clean compile test package update verify install run help
 # Default target: help
 
 BUILD_DIR     := build/windows-x64
@@ -34,6 +34,7 @@ help:
 	@echo "   make compile    Cross-compile lis_workbench.exe + Updater.exe (MinGW)"
 	@echo "   make test       Run tests (placeholder)"
 	@echo "   make package    Create NSIS installer + update zip + manifest.json"
+	@echo "   make update     Alias for make package"
 	@echo "   make db-update-package  Fetch Release and prepare offline LIS upload materials"
 	@echo "   make verify     Verify binaries and version consistency"
 	@echo "   make install    Copy artifacts to out/windows/dist/"
@@ -73,7 +74,9 @@ test: compile
 	@echo "[test] No automated tests defined. Skipping."
 
 # ── package ────────────────────────────────────────────────────
-.PHONY: package
+.PHONY: package update
+update: package
+
 package: compile
 	@echo "[package] Building NSIS installer for $(VERSION) ..."
 	rm -rf $(PACKAGE_WORK)

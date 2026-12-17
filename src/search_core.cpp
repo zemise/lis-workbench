@@ -1428,12 +1428,14 @@ bool query_reports(const QueryFilters& filters, std::vector<ReportRow>& rows, st
 #endif
 }
 
-bool query_blood_lis_reports(const QueryFilters& filters, std::vector<ReportRow>& rows, std::string& error, LogFn log) {
+bool query_lis_reports(const QueryFilters& filters, const ReportRow* history_anchor,
+                       std::vector<ReportRow>& rows, std::string& error, LogFn log) {
     querydiag::RequestScope request(__func__, error, log);
     log = request.log_callback();
     request.observe_rows(rows);
     rows.clear();
 #ifndef _WIN32
+    (void)history_anchor;
     (void)filters;
     (void)log;
     error = querydiag::safe_error(querydiag::Operation::platform);
@@ -1460,7 +1462,7 @@ bool query_blood_lis_reports(const QueryFilters& filters, std::vector<ReportRow>
         << " isnull(RTRIM(sx.SEX_NAME),''),"
         << " isnull(cast(r.ROOM_CODE as varchar(20)),''),"
         << " isnull(cast(r.MACH_CODE as varchar(20)),''),"
-        << " isnull(LTRIM(RTRIM(r.PAT_PHONE)),'')"
+        << (history_anchor ? " isnull(r.REG_NO,'')" : " isnull(LTRIM(RTRIM(r.PAT_PHONE)),'')")
         << " FROM LS_AS_REPORT r WITH (NOLOCK)"
         << " LEFT JOIN LS_AS_SEX sx WITH (NOLOCK) ON sx.SEX_CODE=r.SEX"
         << " LEFT JOIN JC_EMPLOYEE_PROPERTY emp_oper WITH (NOLOCK) ON emp_oper.EMPLOYEE_ID=r.OPER_CODE"
@@ -1484,7 +1486,21 @@ bool query_blood_lis_reports(const QueryFilters& filters, std::vector<ReportRow>
     if (!trim(filters.end_date).empty()) {
         sql << " AND r.CHK_DATE < DATEADD(day,1,'" << sql_escape(trim(filters.end_date)) << "')";
     }
-    sql << sql_room_machine_exclude_filter(filters.lis_blood_exclude_machines, "r");
+    if (history_anchor) {
+        const auto& anchor = *history_anchor;
+        if (patient_no_list.empty() || trim(anchor.rep_no).empty() || trim(anchor.reg_no).empty()) {
+            error = "缺少住院号或验单号，无法查询历史结果。";
+            return false;
+        }
+        // Restrict before TOP, including reports earlier on the same day.
+        sql << " AND EXISTS (SELECT 1 FROM LS_AS_REPORT a WHERE a.DELETE_BIT=0";
+        add_eq(sql, "a.REP_NO", anchor.rep_no);
+        add_eq(sql, "a.REG_NO", anchor.reg_no);
+        sql << " AND a.TYPE=r.TYPE"
+            << " AND (r.CHK_DATE<a.CHK_DATE OR (r.CHK_DATE=a.CHK_DATE AND r.REP_NO<a.REP_NO)))";
+    } else {
+        sql << sql_room_machine_exclude_filter(filters.lis_blood_exclude_machines, "r");
+    }
     sql << " ORDER BY r.CHK_DATE DESC,r.REP_NO DESC";
 
     if (log) {
@@ -1509,7 +1525,8 @@ bool query_blood_lis_reports(const QueryFilters& filters, std::vector<ReportRow>
         row.sex = fetch_column(stmt, 9);
         row.room_code = fetch_column(stmt, 10);
         row.mach_code = fetch_column(stmt, 11);
-        row.patient_phone = fetch_column(stmt, 12);
+        if (history_anchor) row.reg_no = fetch_column(stmt, 12);
+        else row.patient_phone = fetch_column(stmt, 12);
         rows.push_back(row);
     }
 
@@ -1570,13 +1587,14 @@ bool query_latest_report_phone_by_reg_no(const std::string& connection_string, c
 
 bool query_inpatient_nos_by_social_no_from_reg_no(const std::string& connection_string, const std::string& reg_no,
                                                   std::vector<std::string>& inpatient_nos, std::string& error,
-                                                  LogFn log) {
+                                                  LogFn log, bool require_id_format) {
     querydiag::RequestScope request(__func__, error, log);
     log = request.log_callback();
     inpatient_nos.clear();
 #ifndef _WIN32
     (void)connection_string;
     (void)reg_no;
+    (void)require_id_format;
     (void)log;
     error = querydiag::safe_error(querydiag::Operation::platform);
     return false;
@@ -1599,8 +1617,17 @@ bool query_inpatient_nos_by_social_no_from_reg_no(const std::string& connection_
         << " ON LTRIM(RTRIM(isnull(z2.SOCIAL_NO,'')))=LTRIM(RTRIM(isnull(z1.SOCIAL_NO,'')))"
         << " WHERE LTRIM(RTRIM(isnull(z1.INPATIENT_NO,'')))='" << sql_escape(trimmed_reg_no) << "'"
         << " AND NULLIF(LTRIM(RTRIM(isnull(z1.SOCIAL_NO,''))),'') IS NOT NULL"
-        << " AND NULLIF(LTRIM(RTRIM(isnull(z2.INPATIENT_NO,''))),'') IS NOT NULL"
-        << " ORDER BY LTRIM(RTRIM(isnull(z2.INPATIENT_NO,'')))";
+        << " AND NULLIF(LTRIM(RTRIM(isnull(z2.INPATIENT_NO,''))),'') IS NOT NULL";
+    if (require_id_format) {
+        // Reject obvious placeholders before expanding a single identity to many admissions.
+        const char* id = "LTRIM(RTRIM(z1.SOCIAL_NO))";
+        sql << " AND ((LEN(" << id << ")=15 AND " << id << " NOT LIKE '%[^0-9]%')"
+            << " OR (LEN(" << id << ")=18 AND LEFT(" << id << ",17) NOT LIKE '%[^0-9]%'"
+            << " AND RIGHT(" << id << ",1) LIKE '[0-9Xx]'))"
+            << " AND LEFT(" << id << ",1)<>'0'"
+            << " AND " << id << "<>REPLICATE(LEFT(" << id << ",1),LEN(" << id << "))";
+    }
+    sql << " ORDER BY LTRIM(RTRIM(isnull(z2.INPATIENT_NO,'')))";
 
     if (log) {
         log(std::string("query=") + __func__ + " event=execute\n");

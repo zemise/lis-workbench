@@ -1,4 +1,5 @@
 #include "blood_module.h"
+#include "lis_history_window.h"
 
 #ifdef _WIN32
 
@@ -84,6 +85,7 @@ enum LisReportColumn {
     LisReportReviewer = 5,
     LisReportRoomCode = 6,
     LisReportMachineCode = 7,
+    LisReportRegNo = 8,
 };
 
 enum class LisQueryMode {
@@ -183,6 +185,11 @@ struct BloodState {
 };
 
 struct LisState {
+    std::optional<search::ReportRow> history;
+    std::string historyConnection;
+    HWND historyProgress = nullptr;
+    HWND startDate = nullptr;
+    HWND endDate = nullptr;
     ModuleContext ctx;
     HWND patientNo = nullptr;
     HWND patientName = nullptr;
@@ -1227,7 +1234,8 @@ int selectedBloodRow(BloodState* st) {
     return -1;
 }
 
-void insertLisReportRow(HWND list, int index, const search::ReportRow& row) {
+void insertLisReportRow(LisState* st, int index, const search::ReportRow& row) {
+    const HWND list = st->reports;
     insertEmptyRow(list, index);
     setCellUtf8(list, index, LisReportSampleNo, row.oper_no);
     setCellUtf8(list, index, LisReportInspectTime, dateOnly(row.chk_date));
@@ -1237,15 +1245,18 @@ void insertLisReportRow(HWND list, int index, const search::ReportRow& row) {
     setCellUtf8(list, index, LisReportReviewer, row.reviewer);
     setCellUtf8(list, index, LisReportRoomCode, row.room_code);
     setCellUtf8(list, index, LisReportMachineCode, row.mach_code);
+    if (st->history) setCellUtf8(list, index, LisReportRegNo, row.reg_no);
 }
 
-void insertLisResultRow(HWND list, int index, const search::ResultRow& row) {
+void insertLisResultRow(LisState* st, int index, const search::ResultRow& row) {
+    const HWND list = st->results;
     insertEmptyRow(list, index);
-    setCellUtf8(list, index, 0, row.item_code);
-    setCell(list, index, 1, row.item_name);
-    setCell(list, index, 2, row.result);
-    setCellUtf8(list, index, 3, deviationText(row));
-    setCellUtf8(list, index, 4, referenceRange(row));
+    int col = 0;
+    if (!st->history) setCellUtf8(list, index, col++, row.item_code);
+    setCell(list, index, col++, row.item_name);
+    setCell(list, index, col++, row.result);
+    setCellUtf8(list, index, col++, deviationText(row));
+    setCellUtf8(list, index, col, referenceRange(row));
 }
 
 const std::string& lisReportSortValue(const search::ReportRow& row, int col) {
@@ -1258,6 +1269,7 @@ const std::string& lisReportSortValue(const search::ReportRow& row, int col) {
         case LisReportReviewer: return row.reviewer;
         case LisReportRoomCode: return row.room_code;
         case LisReportMachineCode: return row.mach_code;
+        case LisReportRegNo: return row.reg_no;
         default: { static const std::string empty; return empty; }
     }
 }
@@ -1281,7 +1293,7 @@ void presentLisReports(LisState* st) {
     SendMessageW(st->reports, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(st->reports);
     for (size_t i = 0; i < st->report_rows.size(); ++i) {
-        insertLisReportRow(st->reports, static_cast<int>(i), st->report_rows[i]);
+        insertLisReportRow(st, static_cast<int>(i), st->report_rows[i]);
     }
     SendMessageW(st->reports, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(st->reports, nullptr, TRUE);
@@ -1291,7 +1303,7 @@ void presentLisResults(LisState* st) {
     SendMessageW(st->results, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(st->results);
     for (size_t i = 0; i < st->result_rows.size(); ++i) {
-        insertLisResultRow(st->results, static_cast<int>(i), st->result_rows[i]);
+        insertLisResultRow(st, static_cast<int>(i), st->result_rows[i]);
     }
     SendMessageW(st->results, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(st->results, nullptr, TRUE);
@@ -1531,6 +1543,7 @@ void drawLisSummary(HWND hwnd, const LisState* st, HDC hdc) {
 }
 
 std::string lisConnectionString(LisState* st) {
+    if (st->history) return st->historyConnection;
     return search::wide_to_utf8(search::build_connection_string_w(st->ctx.dbSettings));
 }
 
@@ -1578,7 +1591,9 @@ void queryLisResults(LisState* st, int reportIndex) {
             finishLisResults(hwnd, state,
                 std::make_unique<LisResultsResult>(std::move(*result)));
         });
-    if (!queued) SetWindowTextW(st->status, L"无法启动项目明细后台任务。");
+    if (!queued) {
+        SetWindowTextW(st->status, L"无法启动项目明细后台任务。");
+    }
 }
 
 void selectLisReport(LisState* st, int index) {
@@ -1623,10 +1638,21 @@ void setLisIdentityHint(LisState* st, const wchar_t* text, COLORREF color) {
     InvalidateRect(st->identityHint, nullptr, TRUE);
 }
 
+void enableLisQueries(LisState* st, BOOL enabled) {
+    if (st->historyProgress) {
+        SendMessageW(st->historyProgress, PBM_SETMARQUEE, !enabled, 35);
+        ShowWindow(st->historyProgress, enabled ? SW_HIDE : SW_SHOWNA);
+    }
+    for (HWND control : {st->queryButton, st->queryNameButton, st->queryIdButton, st->startDate, st->endDate}) {
+        if (control) EnableWindow(control, enabled);
+    }
+}
+
 void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
+    if (st->history) mode = LisQueryMode::SocialNo;
     const bool byName = mode == LisQueryMode::Name;
     const bool bySocialNo = mode == LisQueryMode::SocialNo;
-    setLisIdentityEnabled(st, mode == LisQueryMode::PatientNo);
+    setLisIdentityEnabled(st, st->history || mode == LisQueryMode::PatientNo);
 
     const auto conn = lisConnectionString(st);
     if (conn.empty()) {
@@ -1648,7 +1674,16 @@ void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
     SYSTEMTIME today{};
     GetLocalTime(&today);
     today.wHour = today.wMinute = today.wSecond = today.wMilliseconds = 0;
-    SYSTEMTIME start = subtractDays(today, lisDaysValue(st));
+    SYSTEMTIME start{};
+    if (st->history) {
+        if (DateTime_GetSystemtime(st->startDate, &start) != GDT_VALID ||
+            DateTime_GetSystemtime(st->endDate, &today) != GDT_VALID) {
+            SetWindowTextW(st->status, L"请选择有效的查询日期。");
+            return;
+        }
+    } else {
+        start = subtractDays(today, lisDaysValue(st));
+    }
 
     char startBuf[16]{};
     char endBuf[16]{};
@@ -1677,7 +1712,7 @@ void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
                 filters.patient_phone = phone;
             }
         }
-    } else if (bySocialNo) {
+    } else if (bySocialNo && !st->history) {
         std::string idError;
         if (!search::query_inpatient_nos_by_social_no_from_reg_no(conn, st->patient_no, filters.patient_nos, idError)) {
             setLisIdentityEnabled(st, TRUE);
@@ -1689,11 +1724,15 @@ void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
             MessageBoxW(nullptr, L"未能从住院病人信息表中找到当前病人号对应的身份证号，无法按身份证查询。", L"未找到身份证", MB_ICONWARNING);
             return;
         }
-    } else {
+    } else if (!bySocialNo) {
         filters.patient_no = st->patient_no;
     }
     filters.start_date = startBuf;
     filters.end_date = endBuf;
+    if (filters.start_date > filters.end_date) {
+        SetWindowTextW(st->status, L"开始日期不能晚于结束日期。");
+        return;
+    }
     filters.limit = 500;
 
     st->report_rows.clear();
@@ -1702,8 +1741,10 @@ void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
     ++st->resultGeneration;
     ListView_DeleteAllItems(st->reports);
     ListView_DeleteAllItems(st->results);
-    setLisSummaryLoading(st);
-    if (bySocialNo) {
+    if (!st->history) setLisSummaryLoading(st);
+    if (st->history) {
+        SetWindowTextW(st->status, L"正在匹配身份证并查询历史报告…");
+    } else if (bySocialNo) {
         setLisIdentityHint(st, L"已按身份证匹配住院号", COLOR_TRUSTED);
         SetWindowTextW(st->status, L"正在按身份证查询检验结果...");
     } else if (byName && !search::trim(filters.patient_phone).empty()) {
@@ -1717,31 +1758,34 @@ void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
         SetWindowTextW(st->status, byName ? L"正在按名字查询检验结果..." : L"正在查询检验结果...");
     }
 
-    EnableWindow(st->queryButton, FALSE);
-    EnableWindow(st->queryNameButton, FALSE);
-    EnableWindow(st->queryIdButton, FALSE);
+    enableLisQueries(st, FALSE);
     const HWND hwnd = GetParent(st->reports);
     const int generation = ++st->queryGeneration;
-    const size_t socialNoPatientCount = filters.patient_nos.size();
     const bool queryQueued = st->queryTask.start<LisQueryResult>(
-        [filters, mode, byName, phoneLookupAttempted, socialNoPatientCount, generation] {
+        [filters, mode, byName, phoneLookupAttempted, history = st->history, generation](app::WindowTaskContext task) mutable {
             LisQueryResult result;
             result.generation = generation;
             result.mode = mode;
             result.phoneFiltered = byName && !search::trim(filters.patient_phone).empty();
             result.phoneLookupAttempted = phoneLookupAttempted;
-            result.socialNoPatientCount = socialNoPatientCount;
-            result.ok = search::query_blood_lis_reports(
-                filters, result.reports, result.error);
+            if (history) {
+                if (!search::query_inpatient_nos_by_social_no_from_reg_no(filters.connection_string,
+                        history->reg_no, filters.patient_nos, result.error, {}, true) || task.cancelled()) return result;
+                if (filters.patient_nos.empty()) {
+                    result.error = "未找到有效的住院身份证信息，无法查询历史结果。";
+                    return result;
+                }
+            }
+            result.socialNoPatientCount = filters.patient_nos.size();
+            result.ok = search::query_lis_reports(filters, history ? &*history : nullptr,
+                                                  result.reports, result.error);
             return result;
         },
         [hwnd](std::optional<LisQueryResult> result, std::exception_ptr error) {
             auto* state = reinterpret_cast<LisState*>(GetPropW(hwnd, PROP_LIS_STATE));
             if (!state) return;
             if (error || !result) {
-                EnableWindow(state->queryButton, TRUE);
-                EnableWindow(state->queryNameButton, TRUE);
-                EnableWindow(state->queryIdButton, TRUE);
+                enableLisQueries(state, TRUE);
                 SetWindowTextW(state->status, L"检验结果后台任务异常。");
                 LOG_ERROR("Blood LIS query task failed");
                 return;
@@ -1749,7 +1793,7 @@ void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
             finishLisQuery(hwnd, state,
                 std::make_unique<LisQueryResult>(std::move(*result)));
         });
-    const bool summaryQueued = st->summaryTask.start<LisSummaryResult>(
+    const bool summaryQueued = st->history || st->summaryTask.start<LisSummaryResult>(
         [filters, generation] {
             LisSummaryResult result;
             result.generation = generation;
@@ -1772,9 +1816,7 @@ void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
                 std::make_unique<LisSummaryResult>(std::move(*result)));
         });
     if (!queryQueued) {
-        EnableWindow(st->queryButton, TRUE);
-        EnableWindow(st->queryNameButton, TRUE);
-        EnableWindow(st->queryIdButton, TRUE);
+        enableLisQueries(st, TRUE);
         SetWindowTextW(st->status, L"无法启动检验结果后台任务。");
     }
     if (!summaryQueued) {
@@ -1788,9 +1830,7 @@ void runLisQuery(LisState* st, LisQueryMode mode = LisQueryMode::PatientNo) {
 
 void finishLisQuery(HWND hwnd, LisState* st, std::unique_ptr<LisQueryResult> result) {
     if (!st || result->generation != st->queryGeneration) return;
-    EnableWindow(st->queryButton, TRUE);
-    EnableWindow(st->queryNameButton, TRUE);
-    EnableWindow(st->queryIdButton, TRUE);
+    enableLisQueries(st, TRUE);
     if (!result->ok) {
         SetWindowTextW(st->status, L"查询失败。");
         MessageBoxW(hwnd, search::utf8_to_wide(result->error).c_str(), L"查询检验结果失败", MB_ICONERROR);
@@ -1806,6 +1846,14 @@ void finishLisQuery(HWND hwnd, LisState* st, std::unique_ptr<LisQueryResult> res
     }
     sortLisReports(st);
     presentLisReports(st);
+    if (st->history) {
+        const auto text = L"按身份证匹配 " + std::to_wstring(result->socialNoPatientCount) +
+            L" 个住院号，全部仪器历史报告 " + std::to_wstring(st->report_rows.size()) +
+            (st->report_rows.size() == 500 ? L" 份（已达上限，可缩小日期范围）。" : L" 份。");
+        SetWindowTextW(st->status, text.c_str());
+        selectLisReport(st, st->report_rows.empty() ? -1 : 0);
+        return;
+    }
     size_t bloodTypeCount = 0;
     size_t cbcCount = 0;
     countLisReportInstrumentMatches(st, bloodTypeCount, cbcCount);
@@ -1863,6 +1911,58 @@ void finishLisResults(HWND hwnd, LisState* st, std::unique_ptr<LisResultsResult>
     presentLisResults(st);
 }
 
+void layoutLisHistory(LisState* st, int w, int h, float scale) {
+    auto S = [scale](int v) { return static_cast<int>(v * scale); };
+    const int pad = S(12), gap = S(10), fieldH = S(28);
+    const bool compact = w < S(1060);
+    const int buttonW = S(158), buttonX = w - pad - buttonW;
+    const int buttonY = compact ? pad + S(40) : pad;
+    MoveWindow(st->queryIdButton, buttonX, buttonY, buttonW, S(32), TRUE);
+    MoveWindow(st->historyProgress, buttonX, buttonY + S(38), buttonW, S(12), TRUE);
+
+    int x = pad, y = pad;
+    auto field = [&](HWND label, HWND value, int labelW, int width) {
+        MoveWindow(label, x, y + S(4), labelW, S(24), TRUE);
+        x += labelW + S(5);
+        MoveWindow(value, x, y, width, fieldH, TRUE);
+        x += width + gap;
+    };
+    const int fieldsW = (compact ? w - pad : buttonX - gap) - pad;
+    const int extra = (std::max)(0, fieldsW - S(646));
+    field(st->labelPatientNo, st->patientNo, S(60), S(124) + extra / 3);
+    field(st->labelPatientName, st->patientName, S(60), S(104) + extra / 3);
+    field(st->labelPatientSex, st->patientSex, S(60), S(54) + extra / 6);
+    field(st->labelPatientAge, st->patientAge, S(60), S(74) + extra / 6);
+    x = pad;
+    y += S(40);
+    field(st->labelDays, st->startDate, S(68), S(135));
+    field(st->labelDaysHint, st->endDate, S(68), S(135));
+    if (compact) {
+        x = pad;
+        y += S(34);
+    }
+    MoveWindow(st->status, x, y + S(4), (std::max)(0, buttonX - gap - x), S(24), TRUE);
+
+    const int top = y + fieldH + pad;
+    const int width = (std::max)(0, w - 2 * pad - gap);
+    const int height = (std::max)(0, h - top - pad);
+    const int left = width * 58 / 100, right = width - left;
+    MoveWindow(st->reports, pad, top, left, height, TRUE);
+    MoveWindow(st->results, pad + left + gap, top, right, height, TRUE);
+
+    const int scrollbar = S(24);
+    const int reportWidths[] = {S(64), S(106), (std::max)(S(146), left - S(700) - scrollbar),
+                                S(120), S(70), S(70), S(80), S(80), S(110)};
+    for (int i = 0; i <= LisReportRegNo; ++i)
+        ListView_SetColumnWidth(st->reports, i, reportWidths[i]);
+    const int detailWidth = (std::max)(S(400), right - scrollbar);
+    const int name = detailWidth * 36 / 100, value = detailWidth * 22 / 100;
+    ListView_SetColumnWidth(st->results, 0, name);
+    ListView_SetColumnWidth(st->results, 1, value);
+    ListView_SetColumnWidth(st->results, 2, S(60));
+    ListView_SetColumnWidth(st->results, 3, detailWidth - name - value - S(60));
+}
+
 void layoutLisWindow(HWND hwnd, LisState* st) {
     RECT rc{};
     GetClientRect(hwnd, &rc);
@@ -1873,6 +1973,10 @@ void layoutLisWindow(HWND hwnd, LisState* st) {
 
     const int margin = S(14);
     const int gap = S(10);
+    if (st->history) {
+        layoutLisHistory(st, w, h, s);
+        return;
+    }
     const int sidebarW = S(360);
     const int sidebarX = margin;
     const int sidebarRight = (std::min)(w - margin, sidebarX + sidebarW);
@@ -1903,6 +2007,8 @@ void layoutLisWindow(HWND hwnd, LisState* st) {
     moveSidebarField(st->labelPatientSex, st->patientSex);
 
     sideY += S(8);
+    const int buttonW = contentW;
+    const int buttonH = S(34);
     MoveWindow(st->labelSummarySection, contentX, sideY, S(90), S(24), TRUE);
     ShowWindow(st->identityHint, SW_SHOW);
     MoveWindow(st->identityHint, contentX + S(96), sideY + S(1), contentW - S(96), S(24), TRUE);
@@ -1929,8 +2035,6 @@ void layoutLisWindow(HWND hwnd, LisState* st) {
     MoveWindow(st->labelDaysMax, contentRight - rangeLabelW, sideY + S(5), rangeLabelW, S(22), TRUE);
     sideY += S(46);
 
-    const int buttonW = contentW;
-    const int buttonH = S(34);
     MoveWindow(st->queryButton, contentX, sideY, buttonW, buttonH, TRUE);
     sideY += S(38);
     MoveWindow(st->queryNameButton, contentX, sideY, buttonW, buttonH, TRUE);
@@ -1986,35 +2090,58 @@ LRESULT CALLBACK lisWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->labelPatientName = createStatic(hwnd, L"姓　名：", SS_RIGHT, 0, 0, 0, 0);
             st->labelPatientAge = createStatic(hwnd, L"年　龄：", SS_RIGHT, 0, 0, 0, 0);
             st->labelPatientSex = createStatic(hwnd, L"性　别：", SS_RIGHT, 0, 0, 0, 0);
-            st->labelPatientSection = createStatic(hwnd, L"患者信息", SS_LEFT, 0, 0, 0, 0);
-            st->labelSummarySection = createStatic(hwnd, L"摘要信息", SS_LEFT, 0, 0, 0, 0);
-            st->labelDays = createStatic(hwnd, L"查询范围", SS_LEFT, 0, 0, 0, 0);
-            st->labelDaysHint = createStatic(hwnd, L"14 天", SS_RIGHT, 0, 0, 0, 0);
-            st->labelDaysMin = createStatic(hwnd, L"7", SS_LEFT, 0, 0, 0, 0);
-            st->labelDaysMax = createStatic(hwnd, L"365", SS_RIGHT, 0, 0, 0, 0);
-            st->labelReports = createStatic(hwnd, L"组合项目", SS_LEFT, 0, 0, 0, 0);
-            st->labelResults = createStatic(hwnd, L"详情信息", SS_LEFT, 0, 0, 0, 0);
-            st->identityHint = createStatic(hwnd, L"已按病人号精确匹配", SS_LEFT, 0, 0, 0, 0);
-
+            if (st->history) {
+                st->labelDays = createStatic(hwnd, L"开始日期", SS_RIGHT, 0, 0, 0, 0);
+                st->labelDaysHint = createStatic(hwnd, L"结束日期", SS_RIGHT, 0, 0, 0, 0);
+            } else {
+                st->labelPatientSection = createStatic(hwnd, L"患者信息", SS_LEFT, 0, 0, 0, 0);
+                st->labelSummarySection = createStatic(hwnd, L"摘要信息", SS_LEFT, 0, 0, 0, 0);
+                st->labelDays = createStatic(hwnd, L"查询范围", SS_LEFT, 0, 0, 0, 0);
+                st->labelDaysHint = createStatic(hwnd, L"14 天", SS_RIGHT, 0, 0, 0, 0);
+                st->labelDaysMin = createStatic(hwnd, L"7", SS_LEFT, 0, 0, 0, 0);
+                st->labelDaysMax = createStatic(hwnd, L"365", SS_RIGHT, 0, 0, 0, 0);
+                st->identityHint = createStatic(hwnd, L"已按病人号精确匹配", SS_LEFT, 0, 0, 0, 0);
+                st->labelReports = createStatic(hwnd, L"组合项目", SS_LEFT, 0, 0, 0, 0);
+                st->labelResults = createStatic(hwnd, L"详情信息", SS_LEFT, 0, 0, 0, 0);
+            }
             st->patientNo = createValue(hwnd, L"", 0, 0, 0, 0);
             st->patientName = createValue(hwnd, L"", 0, 0, 0, 0);
             st->patientAge = createValue(hwnd, L"", 0, 0, 0, 0);
             st->patientSex = createValue(hwnd, L"", 0, 0, 0, 0);
-            st->days = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
-                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
-                                       0, 0, 0, 0, hwnd, win32_control_id(IDC_LIS_DAYS),
-                                       GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(st->days, TBM_SETRANGE, TRUE, MAKELPARAM(MIN_LIS_DAYS, MAX_LIS_DAYS));
-            SendMessageW(st->days, TBM_SETPAGESIZE, 0, 7);
-            SendMessageW(st->days, TBM_SETLINESIZE, 0, 1);
-            SendMessageW(st->days, TBM_SETPOS, TRUE, DEFAULT_LIS_DAYS);
-            st->queryButton = CreateWindowExW(0, L"BUTTON", L"按病人号查询", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                              0, 0, 0, 0, hwnd, win32_control_id(IDC_LIS_QUERY), GetModuleHandleW(nullptr), nullptr);
-            st->queryNameButton = CreateWindowExW(0, L"BUTTON", L"按名字查询", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                                  0, 0, 0, 0, hwnd, win32_control_id(IDC_LIS_QUERY_NAME), GetModuleHandleW(nullptr), nullptr);
+            if (st->history) {
+                st->startDate = search::create_date_picker(hwnd, IDC_START_DATE, 0, 0, 0, 0);
+                st->endDate = search::create_date_picker(hwnd, IDC_END_DATE, 0, 0, 0, 0);
+                SYSTEMTIME end{};
+                GetLocalTime(&end);
+                unsigned y{}, m{}, d{};
+                if (std::sscanf(st->history->inspect_date.c_str(), "%u-%u-%u", &y, &m, &d) == 3 &&
+                    y >= 1604 && y <= 9999 && m >= 1 && m <= 12 && d >= 1 && d <= daysInMonth(y, m)) {
+                    end.wYear = y;
+                    end.wMonth = m;
+                    end.wDay = d;
+                }
+                auto start = end;
+                --start.wYear;
+                start.wDay = (std::min)(start.wDay, daysInMonth(start.wYear, start.wMonth));
+                DateTime_SetSystemtime(st->startDate, GDT_VALID, &start);
+                DateTime_SetSystemtime(st->endDate, GDT_VALID, &end);
+            } else {
+                st->days = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                           0, 0, 0, 0, hwnd, win32_control_id(IDC_LIS_DAYS),
+                                           GetModuleHandleW(nullptr), nullptr);
+                SendMessageW(st->days, TBM_SETRANGE, TRUE, MAKELPARAM(MIN_LIS_DAYS, MAX_LIS_DAYS));
+                SendMessageW(st->days, TBM_SETPAGESIZE, 0, 7);
+                SendMessageW(st->days, TBM_SETLINESIZE, 0, 1);
+                SendMessageW(st->days, TBM_SETPOS, TRUE, DEFAULT_LIS_DAYS);
+                st->queryButton = CreateWindowExW(0, L"BUTTON", L"按病人号查询", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                                  0, 0, 0, 0, hwnd, win32_control_id(IDC_LIS_QUERY), GetModuleHandleW(nullptr), nullptr);
+                st->queryNameButton = CreateWindowExW(0, L"BUTTON", L"按名字查询", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                                      0, 0, 0, 0, hwnd, win32_control_id(IDC_LIS_QUERY_NAME), GetModuleHandleW(nullptr), nullptr);
+            }
             st->queryIdButton = CreateWindowExW(0, L"BUTTON", L"按身份证查询", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                                 0, 0, 0, 0, hwnd, win32_control_id(IDC_LIS_QUERY_ID), GetModuleHandleW(nullptr), nullptr);
-            setLisSummaryLoading(st);
+            if (!st->history) setLisSummaryLoading(st);
 
             st->reports = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
@@ -2029,17 +2156,29 @@ LRESULT CALLBACK lisWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             search::add_list_column(st->reports, LisReportRoomCode, L"科室代码", 70);
             search::add_list_column(st->reports, LisReportMachineCode, L"仪器代码", 70);
 
+            if (st->history) {
+                search::add_list_column(st->reports, LisReportRegNo, L"住院号", 108);
+                int order[] = {LisReportInspectTime, LisReportMachineCode, LisReportGroupName, LisReportRegNo,
+                               LisReportSampleNo, LisReportBarcode, LisReportRequester, LisReportReviewer, LisReportRoomCode};
+                ListView_SetColumnOrderArray(st->reports, 9, order);
+            }
             st->results = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                 0, 0, 0, 0, hwnd, win32_control_id(IDC_LIS_RESULTS), GetModuleHandleW(nullptr), nullptr);
             ListView_SetExtendedListViewStyle(st->results, LVS_EX_GRIDLINES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-            search::add_list_column(st->results, 0, L"项目代码", 92);
-            search::add_list_column(st->results, 1, L"项目名称", 145);
-            search::add_list_column(st->results, 2, L"结果", 86);
-            search::add_list_column(st->results, 3, L"偏值", 62);
-            search::add_list_column(st->results, 4, L"参考范围", 140);
+            int col = 0;
+            if (!st->history) search::add_list_column(st->results, col++, L"项目代码", 92);
+            search::add_list_column(st->results, col++, L"项目名称", 145);
+            search::add_list_column(st->results, col++, L"结果", 86);
+            search::add_list_column(st->results, col++, L"偏值", 62);
+            search::add_list_column(st->results, col, L"参考范围", 140);
 
             st->status = createStatic(hwnd, L"", SS_LEFT, 0, 0, 0, 0);
+            if (st->history) {
+                st->historyProgress = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+                    WS_CHILD | PBS_SMOOTH | PBS_MARQUEE, 0, 0, 0, 0, hwnd, nullptr,
+                    GetModuleHandleW(nullptr), nullptr);
+            }
             setValue(st->patientNo, st->patient_no);
             setValue(st->patientName, st->patient_name);
             setValue(st->patientAge, st->patient_age);
@@ -2051,16 +2190,24 @@ LRESULT CALLBACK lisWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }, reinterpret_cast<LPARAM>(st->ctx.uiFont));
 
             applyLisSummaryFonts(hwnd, st);
-            PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_LIS_QUERY, BN_CLICKED), 0);
+            PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(st->history ? IDC_LIS_QUERY_ID : IDC_LIS_QUERY, BN_CLICKED), 0);
             return 0;
         }
+        case WM_GETMINMAXINFO:
+            if (st && st->history) {
+                const float scale = search::dpi_scale_factor(hwnd);
+                auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+                info->ptMinTrackSize = {static_cast<LONG>(720 * scale), static_cast<LONG>(380 * scale)};
+                return 0;
+            }
+            break;
         case WM_SIZE:
             if (st) layoutLisWindow(hwnd, st);
             return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
-            if (st) {
+            if (st && !st->history) {
                 drawLisSummary(hwnd, st, hdc);
             }
             EndPaint(hwnd, &ps);
@@ -2106,7 +2253,7 @@ LRESULT CALLBACK lisWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto* nm = reinterpret_cast<NMHDR*>(lp);
             if (nm->idFrom == IDC_LIS_REPORTS && nm->code == LVN_COLUMNCLICK) {
                 auto* clicked = reinterpret_cast<NMLISTVIEW*>(lp);
-                if (clicked->iSubItem >= LisReportSampleNo && clicked->iSubItem <= LisReportMachineCode) {
+                if (clicked->iSubItem >= LisReportSampleNo && clicked->iSubItem <= LisReportRegNo) {
                     std::string selectedRepNo;
                     const int selected = ListView_GetNextItem(st->reports, -1, LVNI_SELECTED);
                     if (selected >= 0 && selected < static_cast<int>(st->report_rows.size())) {
@@ -2199,19 +2346,38 @@ LRESULT CALLBACK lisWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void showLisWindow(HWND owner, const ModuleContext& ctx, const search::BloodRequestRow& row) {
+void openLisWindow(HWND owner, LisState* st) {
+    const auto& ctx = st->ctx;
     HWND ownerRoot = owner ? GetAncestor(owner, GA_ROOT) : nullptr;
     if (!ownerRoot) ownerRoot = owner;
-
-    if (search::trim(row.patient_no).empty()) {
-        MessageBoxW(ownerRoot ? ownerRoot : owner, L"当前输血申请没有病人号，无法查询检验结果。", L"缺少病人号", MB_ICONWARNING);
-        return;
-    }
 
     static bool registered = false;
     if (!registered) {
         REGISTER_MDI_CHILD_CLASS(ctx.instance, lisWndProc, LIS_WND_CLASS, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
         registered = true;
+    }
+
+    const RECT popupRect = st->history ? centeredPopupRect(ownerRoot, 2240, 1580, 720, 380)
+                                       : centeredPopupRect(ownerRoot, 2240, 1580, 1100, 790);
+
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, LIS_WND_CLASS, st->history ? L"按身份证查询历史检验结果" : L"LIS检验信息",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        popupRect.left, popupRect.top,
+        popupRect.right - popupRect.left,
+        popupRect.bottom - popupRect.top,
+        ownerRoot ? ownerRoot : owner, nullptr, ctx.instance, st);
+    if (hwnd) {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    } else {
+        delete st;
+    }
+}
+
+void showLisWindow(HWND owner, const ModuleContext& ctx, const search::BloodRequestRow& row) {
+    if (search::trim(row.patient_no).empty()) {
+        MessageBoxW(owner, L"当前输血申请没有病人号，无法查询检验结果。", L"缺少病人号", MB_ICONWARNING);
+        return;
     }
 
     auto* st = new LisState;
@@ -2237,20 +2403,7 @@ void showLisWindow(HWND owner, const ModuleContext& ctx, const search::BloodRequ
         st->lis_cbc_machine_pairs = parseRoomMachinePairs(st->lis_cbc_machines);
     }
 
-    const RECT popupRect = centeredPopupRect(ownerRoot, 2240, 1580, 1100, 790);
-
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, LIS_WND_CLASS, L"LIS检验信息",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        popupRect.left, popupRect.top,
-        popupRect.right - popupRect.left,
-        popupRect.bottom - popupRect.top,
-        ownerRoot ? ownerRoot : owner, nullptr, ctx.instance, st);
-    if (hwnd) {
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
-    } else {
-        delete st;
-    }
+    openLisWindow(owner, st);
 }
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2472,6 +2625,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 }  // namespace
+
+void show_regular_lis_history(HWND owner, const ModuleContext& ctx,
+                              const std::string& connection, const search::ReportRow& report) {
+    auto* st = new LisState;
+    st->ctx = ctx;
+    st->history = report;
+    st->historyConnection = connection;
+    st->patient_no = report.reg_no;
+    st->patient_name = report.name;
+    st->patient_age = report.age;
+    st->patient_sex = report.sex;
+    openLisWindow(owner, st);
+}
 
 HWND create_blood_module(const ModuleContext& ctx) {
     if (HWND existing = activate_existing_mdi_child_by_title(ctx.mdiClient, WINDOW_TITLE)) {
