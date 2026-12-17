@@ -5,6 +5,7 @@
 
 #include "app_settings_io.h"
 #include "barcode_label_printing.h"
+#include "lis_history_window.h"
 #include "main_app.h"
 #include "log.h"
 #include "regular_report_barcode_range.h"
@@ -4236,6 +4237,12 @@ void regularShowReportContextMenu(RegularReportState* st, const NMITEMACTIVATE* 
     const auto& report = st->reportRows[static_cast<size_t>(item->iItem)];
     const std::string rep_no = search::trim(report.rep_no);
     const std::string connection = st->reportConnectionString;
+    // The popup runs a nested message loop. Keep the clicked report across refreshes.
+    const auto historyReport = report;
+    const auto canQueryHistory = [&] {
+        return !connection.empty() && !st->reportQueryLoading &&
+               can_query_lis_history(historyReport);
+    };
     const auto cancel_state = search::trim(report.conf);
     const bool can_cancel_audit = !rep_no.empty() && !connection.empty() &&
         (cancel_state == "T" || cancel_state == "S");
@@ -4270,19 +4277,25 @@ void regularShowReportContextMenu(RegularReportState* st, const NMITEMACTIVATE* 
                 REGULAR_IDM_REPORT_CANCEL_AUDIT, L"取消审核");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, REGULAR_IDM_REPORT_TREND, L"趋势图");
+    AppendMenuW(menu, canQueryHistory() ? MF_STRING : (MF_STRING | MF_GRAYED),
+                REGULAR_IDM_REPORT_ID_HISTORY, L"按身份证查询");
     const auto command = TrackPopupMenu(menu,
         TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
         pt.x, pt.y, 0, reportOwner(st), nullptr);
     DestroyMenu(menu);
     if (!command || GetPropW(window, REGULAR_REPORT_PROP_STATE) != st) return;
     if (command != REGULAR_IDM_REPORT_MARK_INSPECTION && command != REGULAR_IDM_REPORT_CLEAR_INSPECTION &&
-        command != REGULAR_IDM_REPORT_CANCEL_AUDIT) {
+        command != REGULAR_IDM_REPORT_CANCEL_AUDIT && command != REGULAR_IDM_REPORT_ID_HISTORY) {
         SendMessageW(window, WM_COMMAND, command, 0);
         return;
     }
     if (app::window_task_detail::sessionSuspended() ||
         session != app::window_task_detail::sessionGeneration() ||
         connection != st->reportConnectionString) return;
+    if (command == REGULAR_IDM_REPORT_ID_HISTORY) {
+        if (canQueryHistory()) show_regular_lis_history(window, st->ctx, connection, historyReport);
+        return;
+    }
     if (command == REGULAR_IDM_REPORT_CANCEL_AUDIT) {
         if (can_cancel_audit) regularCancelAudit(st, connection, rep_no, cancel_state, cancel_label);
         return;

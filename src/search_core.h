@@ -1025,9 +1025,12 @@ bool query_microbiology_report_machine_picker_machines(
 bool query_reports(const QueryFilters& filters, std::vector<ReportRow>& rows, std::string& error, LogFn log = {});
 bool set_report_need_inspect(const std::string& connection_string, const std::string& rep_no,
                              bool need_inspect, bool& changed, std::string& error);
-bool query_blood_lis_reports(const QueryFilters& filters, std::vector<ReportRow>& rows, std::string& error, LogFn log = {});
+bool query_lis_reports(const QueryFilters& filters, const ReportRow* history_anchor,
+                       std::vector<ReportRow>& rows, std::string& error, LogFn log = {});
 bool query_latest_report_phone_by_reg_no(const std::string& connection_string, const std::string& reg_no, std::string& phone, std::string& error, LogFn log = {});
-bool query_inpatient_nos_by_social_no_from_reg_no(const std::string& connection_string, const std::string& reg_no, std::vector<std::string>& inpatient_nos, std::string& error, LogFn log = {});
+bool query_inpatient_nos_by_social_no_from_reg_no(const std::string& connection_string, const std::string& reg_no,
+                                                  std::vector<std::string>& inpatient_nos, std::string& error,
+                                                  LogFn log = {}, bool require_id_format = false);
 // Previous three reviewed reports, ordered by CHK_DATE and REP_NO descending.
 bool query_regular_comparison_history(const std::string& connection_string,
                                      const ReportRow& current,

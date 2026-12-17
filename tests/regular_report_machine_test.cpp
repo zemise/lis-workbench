@@ -1,3 +1,4 @@
+#include "lis_history_window.h"
 #include "regular_report_machine.h"
 
 #include <iostream>
@@ -29,6 +30,21 @@ int main() {
     std::vector<search::ReportRow> rows(1);
     auto& row = rows[0];
     row.id = "5"; row.rep_no = "REP1"; row.mach_code = "626";
+    search::ReportRow history;
+    history.patient_type = "住院";
+    history.rep_no = "100";
+    CHECK(!can_query_lis_history(history));
+    history.reg_no = "100001";
+    CHECK(can_query_lis_history(history));  // No instrument or room required.
+    history.mach_code = "627";
+    history.room_code = "12";
+    CHECK(can_query_lis_history(history));
+    history.patient_type = "门诊";
+    CHECK(!can_query_lis_history(history));
+    history.patient_type = "住院";
+    history.rep_no = " ";
+    CHECK(!can_query_lis_history(history));
+
     row.oper_no = "012"; row.txm_no = "B012";
     row.group_name = "原组合"; row.sample_name = "全血";
     row.sex = "男"; row.age = "30岁"; row.order_text = "医嘱内容";

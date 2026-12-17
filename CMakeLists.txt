@@ -191,6 +191,7 @@ target_link_libraries(login_source_runtime PUBLIC search_core update_core wbemuu
 
 # ── Main application (Win32 MDI shell) ────────────────────────
 set(LIS_REGULAR_REPORT_SOURCES
+    src/blood_module.cpp  # Provides the shared LIS history window.
     src/regular_report_barcode_range.cpp
     src/regular_report_cancel_audit_dialog.cpp
     src/regular_report_comparison.cpp
@@ -214,7 +215,6 @@ add_executable(main_app WIN32
     src/backup_blood_statistics_module.cpp
     src/barcode_label_printing.cpp
     src/barcode_module.cpp
-    src/blood_module.cpp
     src/emergency_statistics_module.cpp
     src/hiv_statistics_module.cpp
     src/immune_duplicate_statistics_module.cpp
